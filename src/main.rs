@@ -22,7 +22,7 @@ use std::thread;
 
 const DEFAULT_PORT: u16 = 8899;
 
-const SUPPORTED_EXTS: &[&str] = &["md", "rs", "py", "toml", "lock", "json", "yaml", "yml", "txt", "ini", "cfg", "log", "c", "h", "ipynb", "tex", "js", "css", "png", "jpg", "jpeg", "gif", "svg", "webp", "pdf"];
+const SUPPORTED_EXTS: &[&str] = &["md", "rs", "py", "toml", "lock", "json", "yaml", "yml", "txt", "ini", "cfg", "log", "c", "h", "ipynb", "tex", "js", "css", "png", "jpg", "jpeg", "gif", "svg", "webp", "pdf", "jsonld"];
 
 
 fn is_image_ext(path: &str) -> bool {
@@ -49,9 +49,13 @@ fn hljs_lang(ext: &str) -> &str {
         "h" => "c",
         "ipynb" => "json",
         "tex" => "latex",
+        "jsonld" => "json",
         _ => ext,
     }
 }
+
+const KG_CSS: &str = include_str!("kg.css");
+const KG_JS: &str = include_str!("kg.js");
 
 const HTML_TPL: &str = r##"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -173,6 +177,7 @@ body{{font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-seri
 .code-with-lines pre:last-child{{flex:1;padding-left:16px;overflow-x:auto;}}
 .code-with-lines pre:last-child code{{background:transparent!important;padding:0!important;}}
 #preview .code-with-lines pre code{{background:transparent;padding:0;}}
+{kg_css}
 </style>
 </head><body>
 <div id="menubar">
@@ -210,6 +215,12 @@ body{{font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-seri
 </div>
 <div class="resizer" id="resizer2"></div>
 <main id="preview" data-file="{file}" data-dir="{dir}" data-pdf="{pdf_file}">{content}</main>
+<div class="resizer" id="resizer3"></div>
+<aside id="kg-panel">
+  <div id="kg-head"><span class="kg-title">知识图谱</span><span id="kg-stats"></span><button id="kg-reset" title="重新布局 / 居中">⟲ 重置</button><button id="kg-close" title="关闭图谱">✕</button></div>
+  <div id="kg-canvas-wrap"><canvas id="kg-canvas"></canvas><div id="kg-tip"></div></div>
+  <div id="kg-legend">滚轮缩放 · 拖动平移 · 悬停/点击节点看详情 · 双击重置布局</div>
+</aside>
 <script id="raw-content" type="application/json">{raw_content}</script>
 </div>
 <div class="modal-overlay" id="new-file-modal">
@@ -243,10 +254,13 @@ body{{font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-seri
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 <script>
+{kg_js}
+</script>
+<script>
 (function(){{
-var HLJS_LANG={{'rs':'rust','py':'python','lock':'toml','yml':'yaml','js':'javascript','ts':'typescript','sh':'bash','ps1':'powershell','log':'plaintext','c':'c','h':'c','toml':'toml','json':'json','yaml':'yaml','ini':'ini','cfg':'ini','txt':'plaintext','ipynb':'json','tex':'latex'}};
-var SUPPORTED_EXTS=['md','rs','py','toml','lock','json','yaml','yml','txt','ini','cfg','log','c','h','ipynb','tex','js','css','png','jpg','jpeg','gif','svg','webp','pdf'];
-var EXT_LABELS={{'md':'Markdown','rs':'Rust','py':'Python','toml':'TOML','lock':'TOML','json':'JSON','yaml':'YAML','yml':'YAML','txt':'Plain Text','ini':'INI','cfg':'INI','log':'Log','c':'C','h':'C Header','ipynb':'Jupyter Notebook','tex':'LaTeX','js':'JavaScript','css':'CSS','png':'PNG Image','jpg':'JPEG Image','jpeg':'JPEG Image','gif':'GIF Image','svg':'SVG Image','webp':'WebP Image','pdf':'PDF'}};
+var HLJS_LANG={{'rs':'rust','py':'python','lock':'toml','yml':'yaml','js':'javascript','ts':'typescript','sh':'bash','ps1':'powershell','log':'plaintext','c':'c','h':'c','toml':'toml','json':'json','yaml':'yaml','ini':'ini','cfg':'ini','txt':'plaintext','ipynb':'json','tex':'latex','jsonld':'json'}};
+var SUPPORTED_EXTS=['md','rs','py','toml','lock','json','yaml','yml','txt','ini','cfg','log','c','h','ipynb','tex','jsonld','js','css','png','jpg','jpeg','gif','svg','webp','pdf'];
+var EXT_LABELS={{'md':'Markdown','rs':'Rust','py':'Python','toml':'TOML','lock':'TOML','json':'JSON','yaml':'YAML','yml':'YAML','txt':'Plain Text','ini':'INI','cfg':'INI','log':'Log','c':'C','h':'C Header','ipynb':'Jupyter Notebook','tex':'LaTeX','js':'JavaScript','css':'CSS','png':'PNG Image','jpg':'JPEG Image','jpeg':'JPEG Image','gif':'GIF Image','svg':'SVG Image','webp':'WebP Image','pdf':'PDF','jsonld':'JSON-LD'}};
 
 var currentFile=null,currentExt=null,isModified=false;
 var sidebar=document.getElementById('sidebar');
@@ -399,6 +413,7 @@ window.saveFile=function(){{
             if(rxhr.status===200){{
               preview.innerHTML=rxhr.responseText;
               renderKatexAndHL();
+              if(currentExt==='jsonld'&&window.KG){{ KG.onFile('jsonld', editor.value); }}
             }}
           }};
           rxhr.send(rbody);
@@ -454,6 +469,14 @@ window.createNewFile=function(){{
 // === Preview update ===
 function updatePreview(){{
   var text=editor.value||'';
+  if(window.KG){{ if(currentExt==='jsonld'){{
+    var jl=HLJS_LANG[currentExt]||'json';
+    preview.innerHTML='<h1>'+escHtml(currentFile?currentFile.filename:'')+'</h1><div class="code-with-lines"><pre><code class="language-'+jl+'">'+escHtml(text)+'</code></pre></div>';
+    try{{hljs.highlightAll();}}catch(e){{}}
+    KG.onFile('jsonld', text);
+    return;
+  }} else {{ KG.hide(); }} }}
+
   // PDF viewer is server-rendered, don't overwrite
   if(currentExt==='pdf'){{if(editor.value){preview.innerHTML=editor.value;}return;}}
   if(currentExt==='md'){{
@@ -1052,6 +1075,7 @@ fn handle(mut s: TcpStream, served: &Path, proj: &Path, base_path: &str) {
         let title = cr.file_name().and_then(|n| n.to_str()).unwrap_or("docs");
         let html = HTML_TPL
             .replace("{{", "{").replace("}}", "}")
+            .replace("{kg_css}", KG_CSS).replace("{kg_js}", KG_JS)
             .replace("{title}", title)
             .replace("{nav}", &nav)
             .replace("{file}", "")
@@ -1161,6 +1185,7 @@ fn handle(mut s: TcpStream, served: &Path, proj: &Path, base_path: &str) {
             let pdf_path = if ext=="pdf"{format!("{}/{}",esc(&dir_val),esc(fname))}else{String::new()};
             let html = HTML_TPL
                 .replace("{{", "{").replace("}}", "}")
+                .replace("{kg_css}", KG_CSS).replace("{kg_js}", KG_JS)
                 .replace("{title}", &format!("{} &mdash; {}", esc(fname), dir_title))
                 .replace("{nav}", &nav)
                 .replace("{file}", &esc(fname))
