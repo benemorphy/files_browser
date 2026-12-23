@@ -854,6 +854,13 @@ fn main() {
         std::process::exit(1);
     }
 
+    // 硬性限制：根目录必须落在 ALLOWED_ROOT（D:\00synchronize）之内
+    let allowed = Path::new(ALLOWED_ROOT).canonicalize().unwrap_or_else(|_| PathBuf::from(ALLOWED_ROOT));
+    if !proj.starts_with(&allowed) {
+        eprintln!("Error: root {:?} outside allowed root {:?}", proj, allowed);
+        std::process::exit(2);
+    }
+
     let addr = format!("127.0.0.1:{}", port);
     let listener = TcpListener::bind(&addr).expect("Cannot bind");
     eprintln!("[files_browser] http://{}  serving {:?}", addr, proj);
@@ -960,7 +967,7 @@ fn handle(mut s: TcpStream, served: &Path, proj: &Path, base_path: &str) {
         let file = q.get("file").cloned().unwrap_or_default();
         if file.is_empty() { send_404(&mut s); return; }
         let cr = cur_root(served, proj, &q);
-        let fp = cr.join(&file);
+        let fp = match safe_join(proj, &cr, &file) { Some(p) => p, None => { send_404(&mut s); return; } };
         let text = if fp.is_file() {
             fs::read_to_string(&fp).ok()
         } else {
@@ -978,7 +985,7 @@ fn handle(mut s: TcpStream, served: &Path, proj: &Path, base_path: &str) {
         let file = q.get("file").cloned().unwrap_or_default();
         if file.is_empty() { send_404(&mut s); return; }
         let cr = cur_root(served, proj, &q);
-        let fp = cr.join(&file);
+        let fp = match safe_join(proj, &cr, &file) { Some(p) => p, None => { send_404(&mut s); return; } };
         let found = if fp.is_file() { Some(fp) } else { walk(served, &file) };
         if let Some(p) = found {
             match fs::read(&p) {
@@ -998,8 +1005,8 @@ fn handle(mut s: TcpStream, served: &Path, proj: &Path, base_path: &str) {
             send(&mut s, 200, "application/json", b"{\"ok\":false,\"error\":\"filename required\"}");
             return;
         }
-        let cr = if dir.is_empty() { served.to_path_buf() } else { served.join(&dir) };
-        let fp = cr.join(&filename);
+        let cr = if dir.is_empty() { served.to_path_buf() } else { match safe_join(proj, served, &dir) { Some(p) => p, None => { send(&mut s, 200, "application/json", b"{\"ok\":false,\"error\":\"path outside allowed root\"}"); return; } } };
+        let fp = match safe_join(proj, &cr, &filename) { Some(p) => p, None => { send(&mut s, 200, "application/json", b"{\"ok\":false,\"error\":\"path outside allowed root\"}"); return; } };
         if let Err(e) = fs::write(&fp, &content) {
             let resp = format!("{{\"ok\":false,\"error\":\"{}\"}}", e);
             send(&mut s, 200, "application/json", resp.as_bytes());
@@ -1052,9 +1059,9 @@ fn handle(mut s: TcpStream, served: &Path, proj: &Path, base_path: &str) {
             send(&mut s, 200, "application/json", b"{\"ok\":false,\"error\":\"unsupported extension\"}");
             return;
         }
-        let cr = if dir.is_empty() { served.to_path_buf() } else { served.join(&dir) };
+        let cr = if dir.is_empty() { served.to_path_buf() } else { match safe_join(proj, served, &dir) { Some(p) => p, None => { send(&mut s, 200, "application/json", b"{\"ok\":false,\"error\":\"path outside allowed root\"}"); return; } } };
         let fname = format!("{}.{}", filename, ext);
-        let fp = cr.join(&fname);
+        let fp = match safe_join(proj, &cr, &fname) { Some(p) => p, None => { send(&mut s, 200, "application/json", b"{\"ok\":false,\"error\":\"path outside allowed root\"}"); return; } };
         if fp.exists() {
             send(&mut s, 200, "application/json", b"{\"ok\":false,\"error\":\"file already exists\"}");
             return;
@@ -1087,7 +1094,7 @@ fn handle(mut s: TcpStream, served: &Path, proj: &Path, base_path: &str) {
     } else if is_supported(Path::new(&path)) && !is_image_ext(path.as_str()) {
         // try find and render
         let cr = cur_root(served, proj, &q);
-        let fp = cr.join(&path);
+        let fp = match safe_join(proj, &cr, &path) { Some(p) => p, None => { send_404(&mut s); return; } };
         let is_pdf = path.ends_with(".pdf");
         let content = if is_pdf {
             // PDF is binary; just check existence, content will be loaded via api/raw_bin
@@ -1203,28 +1210,24 @@ fn handle(mut s: TcpStream, served: &Path, proj: &Path, base_path: &str) {
         if path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".gif") || path.ends_with(".svg") || path.ends_with(".webp") || path.ends_with(".ico") {
             // 优先使用 dir 参数（来自 sidebar 链接直接导航）
             let mut sfp = if !dir_param.is_empty() {
-                served.join(dir_param).join(&path)
+                match safe_join(proj, served, &dir_param).and_then(|d| safe_join(proj, &d, &path)) {
+                    Some(p) => p, None => { send_404(&mut s); return; }
+                }
             } else {
-                served.join(&path)
+                match safe_join(proj, served, &path) { Some(p) => p, None => { send_404(&mut s); return; } }
             };
             // 兜底：把 dir + path 归一化后再解析（处理 ../ 情形，如 docs/sub + ../assets/x.png）
             if !sfp.is_file() {
                 let norm = norm_rel_join(dir_param, &path);
                 if !norm.is_empty() {
-                    let cand = served.join(&norm);
-                    if cand.is_file() { sfp = cand; }
+                    if let Some(cand) = safe_join(proj, served, &norm) {
+                        if cand.is_file() { sfp = cand; }
+                    }
                 }
-            }
-            // Try CWD's ./docs/ as fallback (for auto-start with D:/ serving)
-            if !sfp.is_file() && Path::new("./docs").join(&path).is_file() {
-                sfp = Path::new("./docs").join(&path);
             }
             if !sfp.is_file() && path.starts_with("docs/") {
                 let stripped = path.strip_prefix("docs/").unwrap_or(&path);
-                sfp = served.join(stripped);
-                if !sfp.is_file() && Path::new("./docs").join(stripped).is_file() {
-                    sfp = Path::new("./docs").join(stripped);
-                }
+                if let Some(cand) = safe_join(proj, served, stripped) { sfp = cand; }
             }
             if sfp.is_file() {
                 use std::io::Read;
@@ -1308,12 +1311,48 @@ fn nav_html(served: &Path, proj: &Path, q: &HashMap<String, String>, base_path: 
     p.join("\n")
 }
 
+/// 允许访问的根目录（硬性限定：任何请求都不得解析到此目录之外）
+const ALLOWED_ROOT: &str = r"D:\00synchronize";
+
+/// 把 rel 安全地拼接到 base 下，并保证结果仍落在 root 内。
+/// 拒绝绝对路径 / 盘符 / 用 ".." 逃出 root 的路径；不满足则返回 None。
+fn safe_join(root: &Path, base: &Path, rel: &str) -> Option<PathBuf> {
+    let root_c = root.canonicalize().ok()?;
+    let base_c = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    let base_rel = base_c.strip_prefix(&root_c).ok()?;
+    let mut parts: Vec<String> = Vec::new();
+    for c in base_rel.components() {
+        if let std::path::Component::Normal(x) = c { parts.push(x.to_string_lossy().to_string()); }
+        else { return None; }
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') { return None; }
+    for seg in rel.split(|c| c == '/' || c == '\\') {
+        match seg {
+            "" | "." => {}
+            ".." => { if parts.pop().is_none() { return None; } }
+            s => {
+                if s.len() >= 2 && s.as_bytes()[1] == b':' { return None; }
+                if s.contains(':') { return None; }
+                parts.push(s.to_string());
+            }
+        }
+    }
+    let mut p = root_c.clone();
+    for s in &parts { p.push(s); }
+    // 已存在则 canonicalize 后校验（防 symlink 逃逸）；不存在则校验最近的已存在祖先
+    let mut anc: &Path = p.as_path();
+    while !anc.exists() {
+        match anc.parent() { Some(a) => anc = a, None => return None }
+    }
+    let anc_c = anc.canonicalize().ok()?;
+    if anc_c.starts_with(&root_c) { Some(p) } else { None }
+}
+
 fn cur_root(served: &Path, proj: &Path, q: &HashMap<String, String>) -> PathBuf {
     let dir_raw = q.get("dir").map(|s| s.as_str()).unwrap_or("");
     let dir = if dir_raw.is_empty() { dir_raw } else { &url_decode(dir_raw) };
     if dir.is_empty() || dir == "." { return served.to_path_buf(); }
-    let resolved = served.join(dir).canonicalize().unwrap_or_else(|_| served.to_path_buf());
-    if resolved.starts_with(proj) { resolved } else { proj.to_path_buf() }
+    safe_join(proj, proj, dir).unwrap_or_else(|| proj.to_path_buf())
 }
 
 /// 把 (dir, rel) 拼接后归一化：处理 "." / ".."（".." 弹栈，越界则丢弃）。

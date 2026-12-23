@@ -4,7 +4,7 @@ cd /d "%~dp0"
 
 :: start_files_browser.bat - Launch files_browser
 set PORT=8899
-set ROOT=D:/
+set ROOT=D:\00synchronize
 set BASE_PATH=/docs
 
 echo [files_browser] Starting on port %PORT% serving %ROOT%
